@@ -1,0 +1,5 @@
+/target
+# Файл рояля, 118 МБ: откуда скачать, написано в README.md
+/assets/*.sf2
+# Личные настройки Claude Code
+/.claude/settings.local.json

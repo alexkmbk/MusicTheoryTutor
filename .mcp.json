@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "piano": {
+      "command": "${CLAUDE_PROJECT_DIR:-.}/target/debug/music-theory-tutor-mcp.exe",
+      "args": []
+    }
+  }
+}
