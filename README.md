@@ -93,8 +93,9 @@ F5 собирает отладочную версию и запускает её
 - `src/main.rs` — окно
 - `src/library.rs` — чтение файлов уроков
 - `src/settings.rs` — настройки и их окно
+- `assets/icon` — иконка программы, скрипт, который её рисует, и запасные варианты
 - `src/keyboard.rs`, `src/audio.rs`, `src/recorder.rs` — клавиатура, звук, запись
 
 ## Лицензия
 
-Код — [MIT](LICENSE). Файл рояля — CC BY 3.0, см. `assets/YDP-GrandPiano.txt`.
+Код — [MIT](LICENSE). Файл рояля — CC BY 3.0, см. `assets/YDP-GrandPiano.txt`. Скрипичный ключ на иконке взят из шрифта [Bravura](https://github.com/steinbergmedia/bravura) (OFL).
