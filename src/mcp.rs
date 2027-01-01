@@ -46,6 +46,7 @@ const MAX_DEMO: Duration = Duration::from_secs(60);
 const MAX_STEPS: usize = 100;
 const MAX_EXERCISES: usize = 50;
 const MAX_CHORD: usize = 10;
+const AI_OFF: &str = "Ученик отключил ИИ в окне пианино. Не повторяй вызов, пока он сам не подключит тебя обратно и не скажет об этом.";
 const CHANNEL: &str = "claude/channel";
 const CHANNEL_METHOD: &str = "notifications/claude/channel";
 
@@ -151,7 +152,11 @@ async fn serve_client(
 ) {
     let jobs = server.jobs.clone();
     let set_connected = |connected| {
-        let job: Job = Box::new(move |piano, _| piano.ai_connected = connected);
+        let job: Job = Box::new(move |piano, _| {
+            piano.ai_connected = connected;
+            // Меню относилось к прежнему состоянию.
+            piano.ai_menu = false;
+        });
         // Ошибка значит, что окно закрывается.
         _ = jobs.send(job);
     };
@@ -339,6 +344,7 @@ impl Server {
 
     #[tool(description = "Готовые сценарии уроков: имена файлов и названия.")]
     async fn list_lessons(&self) -> ToolResult {
+        self.run(|_, _| ()).await?;
         let Some(folder) = library::folder() else {
             return Ok("Папки lessons рядом с программой нет".into());
         };
@@ -351,6 +357,7 @@ impl Server {
 
     #[tool(description = "Прочитать сценарий урока.")]
     async fn read_lesson(&self, Parameters(params): Parameters<LessonParams>) -> ToolResult {
+        self.run(|_, _| ()).await?;
         let folder = library::folder().ok_or("папки lessons рядом с программой нет")?;
         library::read(&folder, &params.file)
     }
@@ -415,15 +422,23 @@ impl Server {
     }
 
     /// Выполняет функцию в потоке интерфейса и возвращает её ответ.
+    /// Если ученик отключил ИИ, отказывает.
     async fn run<R: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Piano, &mut Context<Piano>) -> R + Send + 'static,
     ) -> Result<R, String> {
         let closed = |_| "Окно пианино закрыто".to_string();
         let (reply, answer) = oneshot::channel();
-        let job: Job = Box::new(move |piano, cx| _ = reply.send(job(piano, cx)));
+        let job: Job = Box::new(move |piano, cx| {
+            let result = if piano.ai_off {
+                Err(AI_OFF.to_string())
+            } else {
+                Ok(job(piano, cx))
+            };
+            _ = reply.send(result);
+        });
         self.jobs.send(job).map_err(|_| closed(()))?;
-        answer.await.map_err(|_| closed(()))
+        answer.await.map_err(|_| closed(()))?
     }
 }
 

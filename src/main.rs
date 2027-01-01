@@ -21,10 +21,10 @@ use std::{
 };
 
 use gpui::{
-    Anchor, Anchored, Animation, AnimationExt, AnyView, App, Bounds, Context, Div, Entity,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point,
-    SharedString, Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowHandle,
-    WindowOptions, anchored, canvas, div, point, prelude::*, px, relative, rgb, size,
+    Anchor, Anchored, Animation, AnimationExt, AnyView, App, Bounds, Context, Deferred, Div,
+    Entity, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels,
+    Point, SharedString, Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowHandle,
+    WindowOptions, anchored, canvas, deferred, div, point, prelude::*, px, relative, rgb, size,
 };
 use gpui_platform::application;
 use rustysynth::SoundFont;
@@ -145,6 +145,9 @@ struct Piano {
     playback: Option<Playback>,
     popup: Option<Popup>,
     ai_connected: bool,
+    /// Ученик отключил ИИ: связь остаётся, но его просьбы отклоняются.
+    ai_off: bool,
+    ai_menu: bool,
     waiting: Arc<Waiting>,
     /// Сюда отправляются события для ИИ.
     events: UnboundedSender<Event>,
@@ -159,7 +162,7 @@ impl Piano {
                 match font {
                     Ok(font) => {
                         this.font = Some(font);
-                        this.status = "Нажимайте клавиши мышью: чем ниже, тем громче".into();
+                        this.status = "".into();
                         this.ensure_engine();
                     }
                     Err(error) => this.status = format!("Нет звука: {error:#}").into(),
@@ -195,6 +198,8 @@ impl Piano {
             playback: None,
             popup: None,
             ai_connected: false,
+            ai_off: false,
+            ai_menu: false,
             waiting,
             events,
         }
@@ -375,10 +380,27 @@ impl Piano {
 
     /// Сообщает о событии, если ИИ не ждёт его сам в `wait_for_player`.
     fn tell_ai(&self, event: Event) {
-        if self.ai_connected && !self.waiting.active() {
+        if self.ai_connected && !self.ai_off && !self.waiting.active() {
             // Ошибка значит, что поток MCP уже завершён вместе с программой.
             _ = self.events.send(event);
         }
+    }
+
+    /// «Отключить ИИ» и «Подключить ИИ».
+    fn toggle_ai(&mut self, cx: &mut Context<Self>) {
+        self.ai_menu = false;
+        self.ai_off = !self.ai_off;
+        if self.ai_off {
+            self.stop_demo();
+        }
+        // Ждущий ИИ сразу узнает об отказе.
+        self.waiting.wake();
+        cx.notify();
+    }
+
+    fn show_ai_menu(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.ai_menu = show;
+        cx.notify();
     }
 
     fn request_hint(&mut self, cx: &mut Context<Self>) {
@@ -736,6 +758,7 @@ impl Piano {
         let can_save = self.take.is_some() && !self.saving;
         div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_3()
             .child(
@@ -761,6 +784,7 @@ impl Piano {
                     .tooltip(tooltip("Открыть файл урока .json, ИИ для этого не нужен"))
                     .on_click(cx.listener(|this, _, _, cx| this.load_lesson(cx))),
             )
+            .child(self.render_ai(cx))
             .child(
                 div()
                     .id("status")
@@ -771,6 +795,73 @@ impl Piano {
                     .text_color(rgb(MUTED))
                     .child(self.status.clone()),
             )
+    }
+
+    /// Подключён ли ИИ. Щелчок открывает меню.
+    fn render_ai(&self, cx: &mut Context<Self>) -> Div {
+        let (text, color) = match (self.ai_off, self.ai_connected) {
+            (true, _) => ("ИИ отключён", MUTED),
+            (false, true) => ("ИИ подключён", GREEN),
+            (false, false) => ("ИИ не подключён", MUTED),
+        };
+        let has_menu = self.ai_off || self.ai_connected;
+        let label = div()
+            .id("ai")
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().size(px(8.)).rounded_full().bg(rgb(color)))
+            .child(text)
+            .when(has_menu, |label| {
+                label
+                    .child(div().text_color(rgb(MUTED)).child("▾"))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.85))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_ai_menu(true, cx)))
+            });
+        let action = if self.ai_off {
+            "Подключить ИИ"
+        } else {
+            "Отключить ИИ"
+        };
+        let menu = div()
+            .absolute()
+            .top(px(30.))
+            .left_0()
+            .occlude()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x45475a))
+            .bg(rgb(0x313244))
+            .child(
+                div()
+                    .id("toggle-ai")
+                    .px_3()
+                    .py_1()
+                    .rounded_sm()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x45475a)))
+                    .child(action)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_ai(cx))),
+            );
+        div()
+            .relative()
+            .flex_none()
+            .child(label)
+            .when(self.ai_menu && has_menu, |place| {
+                place.child(deferred(menu).with_priority(2))
+            })
+    }
+
+    /// Закрывает меню щелчком мимо него, не давая этому щелчку сделать что-то ещё.
+    fn render_menu_backdrop(&self, cx: &mut Context<Self>) -> Option<Deferred> {
+        let backdrop = div().absolute().inset_0().occlude().on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| this.show_ai_menu(false, cx)),
+        );
+        self.ai_menu.then(|| deferred(backdrop).with_priority(1))
     }
 
     fn render_keyboard(&self, cx: &mut Context<Self>) -> Div {
@@ -833,14 +924,7 @@ impl Piano {
             }
             // Серия ещё открыта, но ученик играет своё.
             (None, Some(position)) => format!("Произвольный режим  ·  {position} выполнено"),
-            (_, None) => {
-                let link = if self.ai_connected {
-                    "ИИ подключён"
-                } else {
-                    "ИИ не подключён"
-                };
-                format!("Произвольный режим  ·  {link}")
-            }
+            (_, None) => "Произвольный режим".into(),
         };
         let instruction = exercise.map(|exercise| exercise.instruction.clone());
         let has_details = exercise.is_some_and(|exercise| exercise.details.is_some());
@@ -1052,6 +1136,7 @@ fn text_on(background: u32) -> u32 {
 impl Render for Piano {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1062,6 +1147,7 @@ impl Render for Piano {
             .child(self.render_toolbar(cx))
             .child(self.render_lesson(cx))
             .child(self.render_keyboard(cx))
+            .children(self.render_menu_backdrop(cx))
     }
 }
 
