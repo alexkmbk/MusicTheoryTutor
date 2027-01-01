@@ -301,7 +301,7 @@ type ToolResult = Result<String, String>;
 #[tool_router]
 impl Server {
     #[tool(
-        description = "Состояние пианино: диапазон, включённые в настройках названия нот, есть ли звук, текущее задание и последние сыгранные учеником ноты."
+        description = "Состояние пианино: диапазон, включённые в настройках названия нот, есть ли звук, текущее задание, показанные тобой текст и подсветка (без цветов проверки задания), последние сыгранные учеником ноты."
     )]
     async fn get_state(&self) -> ToolResult {
         json(&self.run(|piano, _| piano.state()).await?)
@@ -444,6 +444,25 @@ pub struct Highlight {
     pub note: Note,
     pub color: u32,
     pub label: Option<String>,
+}
+
+impl Highlight {
+    pub fn report(&self) -> HighlightReport {
+        HighlightReport {
+            note: self.note.id(),
+            color: format!("#{:06x}", self.color),
+            label: self.label.clone(),
+        }
+    }
+}
+
+/// Подсвеченная клавиша в ответе ИИ, поля как у `KeyParams`.
+#[derive(Serialize)]
+pub struct HighlightReport {
+    note: String,
+    color: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
 }
 
 /// Пример, который играет ИИ.
@@ -622,6 +641,27 @@ mod tests {
         for bad in ["", "#", "#12345", "#1234567", "#+12345", "#ффф", "pink"] {
             assert!(parse_color(bad).is_err(), "{bad}");
         }
+    }
+
+    /// ИИ может вернуть подсветку из get_state в highlight_keys, и она не изменится.
+    #[test]
+    fn highlight_report_can_be_sent_back() {
+        let keys = serde_json::json!([
+            {"note": "Bb3", "color": "green", "label": "1"},
+            {"note": "F#4", "color": "#00000a"},
+        ]);
+        let report = |keys| {
+            let keys = parse_highlights(serde_json::from_value(keys).unwrap()).unwrap();
+            serde_json::to_value(keys.iter().map(Highlight::report).collect::<Vec<_>>()).unwrap()
+        };
+        let first = report(keys);
+        assert_eq!(first[0]["note"], "Bb3");
+        assert_eq!(first[0]["label"], "1");
+        assert_eq!(
+            first[1],
+            serde_json::json!({"note": "F#4", "color": "#00000a"})
+        );
+        assert_eq!(report(first.clone()), first);
     }
 
     /// Claude Code обрезает инструкции длиннее 2 КБ.

@@ -32,7 +32,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use audio::AudioEngine;
 use keyboard::{BLACK_KEY_HEIGHT, Key};
 use lesson::{Exercise, ExerciseReport, Feedback, Lesson, Outcome, PlayedReport};
-use mcp::{Demo, Event, Highlight, Waiting};
+use mcp::{Demo, Event, Highlight, HighlightReport, Waiting};
 use note::Note;
 use recorder::{Recording, Take};
 use settings::{Settings, SettingsWindow};
@@ -84,6 +84,10 @@ struct State {
     all_keys_labeled: bool,
     sound: bool,
     exercise: Option<ExerciseReport>,
+    /// Текст над клавиатурой, который показал ИИ.
+    text: Option<String>,
+    /// Подсветка в том виде, в каком её принимает highlight_keys.
+    highlighted_keys: Vec<HighlightReport>,
     recent_notes: Vec<PlayedReport>,
 }
 
@@ -194,6 +198,13 @@ impl Piano {
             all_keys_labeled: self.settings.label_all_keys,
             sound: self.engine.as_ref().is_some_and(|engine| !engine.failed()),
             exercise: self.lesson.exercise_report(),
+            text: self.board.text.as_ref().map(ToString::to_string),
+            highlighted_keys: self
+                .board
+                .highlights
+                .iter()
+                .map(Highlight::report)
+                .collect(),
             recent_notes: self.lesson.recent(RECENT_NOTES),
         }
     }
