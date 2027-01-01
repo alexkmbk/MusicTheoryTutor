@@ -258,6 +258,7 @@ struct PlayParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(crate = "rmcp::schemars")]
 struct StepParams {
     /// Одна нота или ноты аккорда.
@@ -276,12 +277,15 @@ enum RevealParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(crate = "rmcp::schemars")]
-struct ExerciseParams {
+pub struct ExerciseParams {
     /// Короткое название, например «Гамма соль мажор».
     title: String,
     /// Что сделать, одно-два предложения без разметки.
     instruction: String,
+    /// Подробная подсказка: объяснение в простом Markdown (заголовки, списки, **жирный**). Ученик открывает его в отдельном окне щелчком по тексту задания. Ответ не выдавай.
+    details: Option<String>,
     /// Что нужно сыграть, по порядку.
     steps: Vec<StepParams>,
     /// Когда обводить следующую клавишу пунктиром: always — сразу (разучивание), after_mistakes — после трёх ошибок на шаге (по умолчанию), on_request — только по кнопке «Подсказка» (проверка знаний).
@@ -367,7 +371,7 @@ impl Server {
         description = "Дать серию заданий, можно из одного. В каждом нужно сыграть ноты и аккорды по порядку. Заменяет прошлую серию. Программа сама проверяет нажатия и показывает ученику, верно или нет, номер задания и кнопки «Предыдущее задание», «Повторить» и «Следующее задание»: переходит он сам, возврат и повтор начинают задание заново. При переходе твои текст и подсветка убираются, поэтому всё нужное пиши в instruction. После этого вызови wait_for_player."
     )]
     async fn start_exercises(&self, Parameters(params): Parameters<SeriesParams>) -> ToolResult {
-        let series = parse_series(params)?;
+        let series = parse_series(params.exercises)?;
         self.run(move |piano, cx| piano.start_exercises(series, cx))
             .await?;
         Ok("Первое задание на экране. Вызови wait_for_player, чтобы узнать результат.".into())
@@ -577,14 +581,15 @@ fn parse_demo(params: PlayParams) -> Result<Demo, String> {
     Ok(demo)
 }
 
-fn parse_series(params: SeriesParams) -> Result<Vec<Exercise>, String> {
-    if params.exercises.is_empty() || params.exercises.len() > MAX_EXERCISES {
+pub fn parse_series(exercises: Vec<ExerciseParams>) -> Result<Vec<Exercise>, String> {
+    if exercises.is_empty() || exercises.len() > MAX_EXERCISES {
         return Err(format!(
             "в серии должно быть от 1 до {MAX_EXERCISES} заданий"
         ));
     }
-    let exercises = params.exercises.into_iter().enumerate();
     exercises
+        .into_iter()
+        .enumerate()
         .map(|(index, exercise)| {
             parse_exercise(exercise).map_err(|e| format!("задание {}: {e}", index + 1))
         })
@@ -620,6 +625,7 @@ fn parse_exercise(params: ExerciseParams) -> Result<Exercise, String> {
     Ok(Exercise::new(
         params.title,
         params.instruction,
+        params.details.filter(|text| !text.trim().is_empty()),
         steps,
         reveal,
         any_octave,
@@ -660,9 +666,7 @@ mod tests {
         let series = |notes: &[&str]| {
             let one = |note| serde_json::json!({"title": "", "instruction": "", "steps": [{"notes": [note]}]});
             let exercises: Vec<_> = notes.iter().map(one).collect();
-            parse_series(
-                serde_json::from_value(serde_json::json!({"exercises": exercises})).unwrap(),
-            )
+            parse_series(serde_json::from_value(exercises.into()).unwrap())
         };
         assert_eq!(series(&["C4", "D4"]).ok().unwrap().len(), 2);
         assert!(series(&[]).is_err());

@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod details;
 mod keyboard;
 mod lesson;
+mod lesson_file;
 mod library;
 mod mcp;
 mod note;
@@ -20,9 +22,9 @@ use std::{
 
 use gpui::{
     Anchor, Anchored, Animation, AnimationExt, AnyView, App, Bounds, Context, Div, Entity,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
-    Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, anchored,
-    canvas, div, point, prelude::*, px, relative, rgb, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point,
+    SharedString, Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowHandle,
+    WindowOptions, anchored, canvas, div, point, prelude::*, px, relative, rgb, size,
 };
 use gpui_platform::application;
 use rustysynth::SoundFont;
@@ -30,8 +32,10 @@ use serde::Serialize;
 use tokio::sync::mpsc::UnboundedSender;
 
 use audio::AudioEngine;
+use details::DetailsWindow;
 use keyboard::{BLACK_KEY_HEIGHT, Key};
 use lesson::{Exercise, ExerciseReport, Feedback, Lesson, Outcome, PlayedReport};
+use lesson_file::LoadedLesson;
 use mcp::{Demo, Event, Highlight, HighlightReport, Waiting};
 use note::Note;
 use recorder::{Recording, Take};
@@ -98,6 +102,25 @@ struct ActiveRecording {
     _ticker: Task<()>,
 }
 
+/// Окно, которое ещё открывается.
+type Opening<W> = Task<anyhow::Result<WindowHandle<W>>>;
+
+/// Окно, которое открывается из основного и существует в одном экземпляре.
+struct ExtraWindow<W> {
+    handle: Option<WindowHandle<W>>,
+    /// Уже открывается: второй щелчок не должен создать ещё одно.
+    opening: bool,
+}
+
+impl<W> Default for ExtraWindow<W> {
+    fn default() -> Self {
+        Self {
+            handle: None,
+            opening: false,
+        }
+    }
+}
+
 struct Piano {
     keys: Vec<Key>,
     keyboard_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -111,9 +134,10 @@ struct Piano {
     saving: bool,
     status: SharedString,
     settings: Settings,
-    settings_window: Option<WindowHandle<SettingsWindow>>,
-    /// Окно настроек уже открывается: второй щелчок не должен создать ещё одно.
-    settings_opening: bool,
+    settings_window: ExtraWindow<SettingsWindow>,
+    details_window: ExtraWindow<DetailsWindow>,
+    /// Диалог выбора урока уже на экране.
+    choosing_lesson: bool,
     lesson: Lesson,
     board: Board,
     /// Последний пример, чтобы ученик мог его повторить.
@@ -162,8 +186,9 @@ impl Piano {
             saving: false,
             status: "Загружаю рояль…".into(),
             settings: Settings::load(),
-            settings_window: None,
-            settings_opening: false,
+            settings_window: ExtraWindow::default(),
+            details_window: ExtraWindow::default(),
+            choosing_lesson: false,
             lesson: Lesson::default(),
             board: Board::default(),
             demo: None,
@@ -225,6 +250,8 @@ impl Piano {
     fn start_exercises(&mut self, series: Vec<Exercise>, cx: &mut Context<Self>) {
         self.board = Board::default();
         self.lesson.start(series);
+        // Здесь могло остаться название урока из файла.
+        self.status = "Задания от ИИ".into();
         cx.notify();
     }
 
@@ -367,9 +394,33 @@ impl Piano {
         cx.notify();
     }
 
-    /// Открывает окно настроек или поднимает уже открытое.
     fn open_settings(piano: &Entity<Self>, cx: &mut App) {
-        if let Some(window) = piano.read(cx).settings_window
+        Self::open_extra(
+            piano,
+            |this| &mut this.settings_window,
+            SettingsWindow::open,
+            cx,
+        );
+    }
+
+    fn open_details(piano: &Entity<Self>, cx: &mut App) {
+        Self::open_extra(
+            piano,
+            |this| &mut this.details_window,
+            DetailsWindow::open,
+            cx,
+        );
+    }
+
+    /// Открывает дополнительное окно или поднимает уже открытое.
+    fn open_extra<W: Render>(
+        piano: &Entity<Self>,
+        extra: fn(&mut Self) -> &mut ExtraWindow<W>,
+        open: fn(Entity<Self>, &mut App) -> Opening<W>,
+        cx: &mut App,
+    ) {
+        let handle = piano.update(cx, |this, _| extra(this).handle);
+        if let Some(window) = handle
             && window
                 .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
@@ -377,27 +428,71 @@ impl Piano {
             return;
         }
         let opening = piano.update(cx, |this, _| {
-            std::mem::replace(&mut this.settings_opening, true)
+            std::mem::replace(&mut extra(this).opening, true)
         });
         if opening {
             return;
         }
-        let opened = SettingsWindow::open(piano.clone(), cx);
+        let opened = open(piano.clone(), cx);
         let piano = piano.clone();
         cx.spawn(async move |cx| {
             let opened = opened.await;
             piano.update(cx, |this, cx| {
-                this.settings_opening = false;
+                extra(this).opening = false;
                 match opened {
-                    Ok(window) => this.settings_window = Some(window),
+                    Ok(window) => extra(this).handle = Some(window),
                     Err(error) => {
-                        this.status = format!("Не удалось открыть настройки: {error}").into();
+                        this.status = format!("Не удалось открыть окно: {error}").into();
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Спрашивает файл урока и начинает его задания.
+    fn load_lesson(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.choosing_lesson, true) {
+            return;
+        }
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Загрузить".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let lesson = match paths.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(path) => {
+                        let load = async move { lesson_file::load(&path) };
+                        Some(cx.background_spawn(load).await)
+                    }
+                    None => None,
+                },
+                Ok(Err(error)) => Some(Err(format!("{error:#}"))),
+                _ => None,
+            };
+            this.update(cx, |this, cx| {
+                this.choosing_lesson = false;
+                match lesson {
+                    Some(Ok(lesson)) => this.start_loaded(lesson, cx),
+                    Some(Err(error)) => this.status = format!("Урок не загружен: {error}").into(),
+                    None => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn start_loaded(&mut self, lesson: LoadedLesson, cx: &mut Context<Self>) {
+        self.status = format!("Урок «{}»", lesson.title).into();
+        self.board = Board::default();
+        let outcome = self.lesson.replace(lesson.exercises);
+        self.exercise_left(outcome, cx);
     }
 
     /// Названия ноты для текста, с октавой. Пусто, если все названия выключены.
@@ -662,7 +757,15 @@ impl Piano {
                     .on_click(move |_, _, cx| Self::open_settings(&piano, cx))
             })
             .child(
+                button("load", "Загрузить урок…", false, true)
+                    .tooltip(tooltip("Открыть файл урока .json, ИИ для этого не нужен"))
+                    .on_click(cx.listener(|this, _, _, cx| this.load_lesson(cx))),
+            )
+            .child(
                 div()
+                    .id("status")
+                    // Длинное сообщение в строке обрезается.
+                    .tooltip(tooltip(self.status.clone()))
                     .flex_1()
                     .truncate()
                     .text_color(rgb(MUTED))
@@ -740,6 +843,24 @@ impl Piano {
             }
         };
         let instruction = exercise.map(|exercise| exercise.instruction.clone());
+        let has_details = exercise.is_some_and(|exercise| exercise.details.is_some());
+        let piano = cx.entity();
+        let task = div()
+            .id("task")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_lg().child(title))
+            .children(
+                instruction
+                    .map(|text| div().when(has_details, |text| text.underline()).child(text)),
+            )
+            .when(has_details, |task| {
+                task.cursor_pointer()
+                    .hover(|style| style.opacity(0.85))
+                    .tooltip(tooltip("Открыть подробную подсказку"))
+                    .on_click(move |_, _, cx| Self::open_details(&piano, cx))
+            });
         let hint = exercise.and_then(Exercise::hint).map(str::to_owned);
         let name = |note: Note| self.note_text(note);
         let feedback = self.lesson.feedback.map(|feedback| match feedback {
@@ -774,8 +895,7 @@ impl Piano {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_lg().child(title))
-                    .children(instruction)
+                    .child(task)
                     .children(self.board.text.clone().map(|text| line(text, BLUE)))
                     .children(feedback.map(|(text, color)| line(text.into(), color)))
                     .children(hint.map(|hint| line(format!("Подсказка: {hint}").into(), YELLOW))),
@@ -969,7 +1089,7 @@ fn button(
 }
 
 /// Всплывающая подсказка к кнопке.
-struct Tooltip(&'static str);
+struct Tooltip(SharedString);
 
 impl Render for Tooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
@@ -980,12 +1100,14 @@ impl Render for Tooltip {
             .bg(rgb(0xcdd6f4))
             .text_color(rgb(0x11111b))
             .text_sm()
-            .child(self.0)
+            .max_w(px(480.))
+            .child(self.0.clone())
     }
 }
 
-fn tooltip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    move |_, cx| cx.new(|_| Tooltip(text)).into()
+fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tooltip(text.clone())).into()
 }
 
 fn music_dir() -> PathBuf {

@@ -59,7 +59,7 @@ pub fn read(folder: &Path, file: &str) -> Result<String, String> {
     load(&folder.join(file)).map_err(|error| format!("не удалось прочитать «{file}»: {error}"))
 }
 
-fn load(path: &Path) -> io::Result<String> {
+pub fn load(path: &Path) -> io::Result<String> {
     if fs::metadata(path)?.len() > MAX_BYTES {
         return Err(io::Error::other("файл больше 200 КБ"));
     }

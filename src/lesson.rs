@@ -34,6 +34,8 @@ pub struct Step {
 pub struct Exercise {
     pub title: String,
     pub instruction: String,
+    /// Подробная подсказка в Markdown, открывается отдельным окном.
+    pub details: Option<String>,
     steps: Vec<Step>,
     reveal: Reveal,
     any_octave: bool,
@@ -63,6 +65,7 @@ impl Exercise {
     pub fn new(
         title: String,
         instruction: String,
+        details: Option<String>,
         steps: Vec<Step>,
         reveal: Reveal,
         any_octave: bool,
@@ -71,6 +74,7 @@ impl Exercise {
         Self {
             title,
             instruction,
+            details,
             taken: vec![false; steps[0].notes.len()],
             steps,
             reveal,
@@ -98,6 +102,7 @@ impl Exercise {
             ..Self::new(
                 mem::take(&mut self.title),
                 mem::take(&mut self.instruction),
+                self.details.take(),
                 mem::take(&mut self.steps),
                 self.reveal,
                 self.any_octave,
@@ -343,6 +348,16 @@ impl Lesson {
         self.unread = 0;
     }
 
+    /// Заменяет серию по просьбе ученика. Возвращает итог прежней, если она не закончена.
+    pub fn replace(&mut self, series: Vec<Exercise>) -> Option<Outcome> {
+        let outcome = self.cancel();
+        // Итоги прежней серии ИИ ещё может спросить.
+        let results = mem::take(&mut self.results);
+        self.start(series);
+        self.results = results;
+        outcome
+    }
+
     /// Снимает задания. Возвращает итоги, которых ИИ ещё не видел, и
     /// незаконченное задание.
     pub fn stop(&mut self) -> Vec<Outcome> {
@@ -454,6 +469,11 @@ impl Lesson {
         }
         self.unread = (self.unread + 1).min(self.history.len());
         None
+    }
+
+    /// Текущее задание серии, даже если ученик уже играет своё.
+    pub fn opened(&self) -> Option<&Exercise> {
+        self.position().and_then(|_| self.exercise())
     }
 
     /// Задание, которое видит ученик.
@@ -576,7 +596,7 @@ mod tests {
                 hint: Some("подсказка".into()),
             })
             .collect();
-        Exercise::new("т".into(), "и".into(), steps, reveal, any_octave)
+        Exercise::new("т".into(), "и".into(), None, steps, reveal, any_octave)
     }
 
     /// Серия, где задание — одна нота.
@@ -744,6 +764,27 @@ mod tests {
         assert_eq!(lesson.exercise_report().unwrap().attempt, 3);
         lesson.cancel();
         assert!(!lesson.can_repeat());
+    }
+
+    #[test]
+    fn replaced_series_keeps_its_results() {
+        let mut lesson = series(&["C4", "D4"]);
+        lesson.press(60, 80);
+        let new = exercise(&[&["E4"]], Reveal::OnRequest, false);
+        assert!(matches!(
+            lesson.replace(vec![new]),
+            Some(Outcome::ExerciseCancelled { .. })
+        ));
+        assert_eq!(lesson.position(), Some((1, 1)));
+        assert!(matches!(
+            lesson.poll(false),
+            Ok(Outcome::ExerciseFinished { .. })
+        ));
+        assert!(matches!(
+            lesson.poll(false),
+            Ok(Outcome::ExerciseCancelled { .. })
+        ));
+        assert!(matches!(lesson.poll(false), Err(None)));
     }
 
     #[test]
