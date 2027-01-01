@@ -2,6 +2,7 @@
 
 use std::{
     collections::VecDeque,
+    mem,
     time::{Duration, Instant},
 };
 
@@ -46,7 +47,8 @@ pub struct Exercise {
     started: Instant,
     /// Когда задание выполнено или отменено.
     finished: Option<Instant>,
-    cancelled: bool,
+    /// Которая по счёту попытка: ученик может вернуться к заданию.
+    attempt: usize,
     /// С какого времени ученик просто пробует клавиши, а задание стоит.
     paused: Option<Instant>,
     /// Верно нажатые клавиши: горят до конца задания.
@@ -55,8 +57,6 @@ pub struct Exercise {
     red: Vec<Note>,
     /// Ученик ушёл в произвольный режим, задание больше не показываем.
     hidden: bool,
-    /// ИИ уже получил итог.
-    reported: bool,
 }
 
 impl Exercise {
@@ -82,13 +82,35 @@ impl Exercise {
             hints_used: 0,
             started: Instant::now(),
             finished: None,
-            cancelled: false,
+            attempt: 1,
             paused: None,
             green: Vec::new(),
             red: Vec::new(),
             hidden: false,
-            reported: false,
         }
+    }
+
+    /// Начинает задание с чистого листа.
+    fn restart(&mut self) {
+        let attempt = self.attempt + usize::from(self.touched());
+        *self = Self {
+            attempt,
+            ..Self::new(
+                mem::take(&mut self.title),
+                mem::take(&mut self.instruction),
+                mem::take(&mut self.steps),
+                self.reveal,
+                self.any_octave,
+            )
+        };
+    }
+
+    /// Ученик уже что-то сделал, а не просто пролистнул задание.
+    fn touched(&self) -> bool {
+        self.current > 0
+            || self.taken.contains(&true)
+            || !self.mistakes.is_empty()
+            || self.hints_used > 0
     }
 
     pub fn active(&self) -> bool {
@@ -190,8 +212,12 @@ impl Exercise {
         }
     }
 
-    fn report(&self, now: Instant) -> ExerciseReport {
+    fn report(&self, (number, total): (usize, usize)) -> ExerciseReport {
+        let end = self.finished.or(self.paused).unwrap_or_else(Instant::now);
         ExerciseReport {
+            number,
+            total,
+            attempt: self.attempt,
             title: self.title.clone(),
             finished: self.current == self.steps.len(),
             steps_done: self.current,
@@ -200,18 +226,7 @@ impl Exercise {
             mistakes: self.mistakes.clone(),
             hints_used: self.hints_used,
             paused: self.paused(),
-            seconds: seconds(self.finished.or(self.paused).unwrap_or(now) - self.started),
-        }
-    }
-
-    fn outcome(&self, now: Instant) -> Outcome {
-        let exercise = self.report(now);
-        if self.cancelled {
-            Outcome::ExerciseCancelled { exercise }
-        } else if self.active() {
-            Outcome::ExerciseInProgress { exercise }
-        } else {
-            Outcome::ExerciseFinished { exercise }
+            seconds: seconds(end - self.started),
         }
     }
 }
@@ -252,8 +267,12 @@ pub struct Mistake {
     played: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ExerciseReport {
+    /// Номер задания в серии и сколько их всего.
+    number: usize,
+    total: usize,
+    attempt: usize,
     title: String,
     finished: bool,
     steps_done: usize,
@@ -262,13 +281,13 @@ pub struct ExerciseReport {
     waiting_for: Option<Vec<String>>,
     mistakes: Vec<Mistake>,
     hints_used: usize,
-    /// Ученик нажал «Попробовать»: играет сам, нажатия не проверяются.
+    /// Ученик нажал «Тренировка»: играет сам, нажатия не проверяются.
     paused: bool,
     /// Без времени на пробы.
     seconds: f32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PlayedReport {
     note: String,
     velocity: u8,
@@ -276,13 +295,17 @@ pub struct PlayedReport {
 }
 
 /// Чем закончилось ожидание ученика.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Outcome {
     ExerciseFinished {
         exercise: ExerciseReport,
     },
-    /// Ученик нажал «Отменить задание».
+    /// Ученик начал задание и ушёл к другому, не закончив.
+    ExerciseSkipped {
+        exercise: ExerciseReport,
+    },
+    /// Ученик отказался от всей серии, `exercise` — где он остановился.
     ExerciseCancelled {
         exercise: ExerciseReport,
     },
@@ -297,7 +320,13 @@ pub enum Outcome {
 
 #[derive(Default)]
 pub struct Lesson {
-    pub exercise: Option<Exercise>,
+    /// Серия заданий, может состоять из одного.
+    series: Vec<Exercise>,
+    index: usize,
+    /// Ученик отказался от серии.
+    cancelled: bool,
+    /// Итоги, которые ИИ ещё не получил, по порядку.
+    results: VecDeque<Outcome>,
     pub feedback: Option<Feedback>,
     history: VecDeque<Played>,
     /// Сколько последних нот ИИ ещё не видел.
@@ -305,28 +334,94 @@ pub struct Lesson {
 }
 
 impl Lesson {
-    pub fn start(&mut self, exercise: Exercise) {
-        self.exercise = Some(exercise);
+    pub fn start(&mut self, series: Vec<Exercise>) {
+        self.series = series;
+        self.index = 0;
+        self.cancelled = false;
+        self.results.clear();
         self.feedback = None;
         self.unread = 0;
     }
 
-    /// Снимает задание и возвращает, что ученик успел.
-    pub fn stop(&mut self) -> Option<ExerciseReport> {
-        self.feedback = None;
-        self.unread = 0;
-        let exercise = self.exercise.take()?;
-        Some(exercise.report(Instant::now()))
+    /// Снимает задания. Возвращает итоги, которых ИИ ещё не видел, и
+    /// незаконченное задание.
+    pub fn stop(&mut self) -> Vec<Outcome> {
+        let mut results: Vec<_> = self.results.drain(..).collect();
+        if self.exercise_active() {
+            let exercise = self.exercise_report();
+            results.extend(exercise.map(|exercise| Outcome::ExerciseInProgress { exercise }));
+        }
+        self.start(Vec::new());
+        results
+    }
+
+    fn exercise(&self) -> Option<&Exercise> {
+        self.series.get(self.index)
+    }
+
+    /// Текущее задание, если оно ещё не закончено.
+    fn active_mut(&mut self) -> Option<&mut Exercise> {
+        self.series.get_mut(self.index).filter(|e| e.active())
     }
 
     pub fn exercise_active(&self) -> bool {
-        self.exercise.as_ref().is_some_and(Exercise::active)
+        self.exercise().is_some_and(Exercise::active)
     }
 
-    pub fn press(&mut self, midi: u8, velocity: u8) {
+    /// Номер текущего задания и сколько их в серии. `None`, если серии нет.
+    pub fn position(&self) -> Option<(usize, usize)> {
+        let open = !self.series.is_empty() && !self.cancelled;
+        open.then_some((self.index + 1, self.series.len()))
+    }
+
+    pub fn has_previous(&self) -> bool {
+        self.position().is_some_and(|(number, _)| number > 1)
+    }
+
+    pub fn has_next(&self) -> bool {
+        self.position()
+            .is_some_and(|(number, total)| number < total)
+    }
+
+    /// Серия не закончена, и от неё ещё можно отказаться.
+    pub fn can_cancel(&self) -> bool {
+        self.exercise_active() || self.has_next()
+    }
+
+    /// «Следующее задание». Возвращает итог, если прошлое брошено на середине.
+    pub fn next(&mut self) -> Option<Outcome> {
+        self.has_next().then(|| self.open(self.index + 1))?
+    }
+
+    /// «Предыдущее задание».
+    pub fn previous(&mut self) -> Option<Outcome> {
+        self.has_previous().then(|| self.open(self.index - 1))?
+    }
+
+    fn open(&mut self, index: usize) -> Option<Outcome> {
+        let skipped = self.exercise().is_some_and(|e| e.active() && e.touched());
+        let exercise = self.exercise_report().filter(|_| skipped);
+        self.index = index;
+        self.series[index].restart();
+        self.feedback = None;
+        // Ноты, сыгранные между заданиями, к новому не относятся.
+        self.unread = 0;
+        self.conclude(Outcome::ExerciseSkipped {
+            exercise: exercise?,
+        })
+    }
+
+    /// Ставит итог в очередь для ИИ и возвращает его же.
+    fn conclude(&mut self, outcome: Outcome) -> Option<Outcome> {
+        self.results.push_back(outcome.clone());
+        Some(outcome)
+    }
+
+    /// Возвращает итог, если это нажатие закончило задание.
+    pub fn press(&mut self, midi: u8, velocity: u8) -> Option<Outcome> {
         // Пробы остаются между учеником и пианино.
         if self.trying() {
-            return;
+            return None;
         }
         let at = Instant::now();
         if self.history.len() == HISTORY {
@@ -334,23 +429,26 @@ impl Lesson {
         }
         self.history.push_back(Played { midi, velocity, at });
         self.feedback = None;
-        match &mut self.exercise {
-            // Ноты задания попадают в отчёт о нём, а не в свободную игру.
-            Some(exercise) if exercise.active() => {
-                self.feedback = Some(exercise.press(midi, at));
+        // Ноты задания попадают в отчёт о нём, а не в свободную игру.
+        if let Some(exercise) = self.active_mut() {
+            let feedback = exercise.press(midi, at);
+            self.feedback = Some(feedback);
+            if !matches!(feedback, Feedback::Finished(_)) {
+                return None;
             }
-            finished => {
-                if let Some(exercise) = finished {
-                    exercise.hidden = true;
-                }
-                self.unread = (self.unread + 1).min(self.history.len());
-            }
+            let exercise = self.exercise_report()?;
+            return self.conclude(Outcome::ExerciseFinished { exercise });
         }
+        if let Some(finished) = self.series.get_mut(self.index) {
+            finished.hidden = true;
+        }
+        self.unread = (self.unread + 1).min(self.history.len());
+        None
     }
 
     /// Задание, которое видит ученик.
     pub fn shown(&self) -> Option<&Exercise> {
-        self.exercise.as_ref().filter(|exercise| !exercise.hidden)
+        self.exercise().filter(|exercise| !exercise.hidden)
     }
 
     /// Идёт задание, и нажатия проверяются.
@@ -360,14 +458,12 @@ impl Lesson {
 
     /// Ученик пробует клавиши, не выполняя задание.
     pub fn trying(&self) -> bool {
-        self.exercise
-            .as_ref()
-            .is_some_and(|exercise| exercise.active() && exercise.paused())
+        self.exercise().is_some_and(|e| e.active() && e.paused())
     }
 
-    /// «Попробовать» и «Продолжить». Прогресс и подсветка не меняются.
+    /// «Тренировка» и «Продолжить». Прогресс и подсветка не меняются.
     pub fn toggle_trying(&mut self) {
-        if let Some(exercise) = self.exercise.as_mut().filter(|e| e.active()) {
+        if let Some(exercise) = self.active_mut() {
             match exercise.paused.take() {
                 Some(since) => exercise.started += since.elapsed(),
                 None => exercise.paused = Some(Instant::now()),
@@ -375,25 +471,23 @@ impl Lesson {
         }
     }
 
-    /// Ученик отказался от задания.
-    pub fn cancel(&mut self) {
-        if let Some(exercise) = self.exercise.as_mut().filter(|e| e.active()) {
-            exercise.finished = Some(exercise.paused.take().unwrap_or_else(Instant::now));
-            exercise.cancelled = true;
-            exercise.hidden = true;
-            self.feedback = None;
+    /// Ученик отказался от серии.
+    pub fn cancel(&mut self) -> Option<Outcome> {
+        if !self.can_cancel() {
+            return None;
         }
-    }
-
-    /// Чем закончилось задание. `None`, пока оно идёт.
-    pub fn ended(&self) -> Option<Outcome> {
-        let exercise = self.exercise.as_ref().filter(|e| !e.active())?;
-        Some(exercise.outcome(Instant::now()))
+        if let Some(exercise) = self.active_mut() {
+            exercise.finished = Some(exercise.paused.take().unwrap_or_else(Instant::now));
+        }
+        self.series[self.index].hidden = true;
+        self.cancelled = true;
+        self.feedback = None;
+        let exercise = self.exercise_report()?;
+        self.conclude(Outcome::ExerciseCancelled { exercise })
     }
 
     pub fn request_hint(&mut self) {
-        if let Some(exercise) = &mut self.exercise
-            && exercise.active()
+        if let Some(exercise) = self.active_mut()
             && !exercise.hint_requested
         {
             exercise.hint_requested = true;
@@ -402,7 +496,8 @@ impl Lesson {
     }
 
     pub fn exercise_report(&self) -> Option<ExerciseReport> {
-        Some(self.exercise.as_ref()?.report(Instant::now()))
+        let position = (self.index + 1, self.series.len());
+        Some(self.exercise()?.report(position))
     }
 
     pub fn recent(&self, count: usize) -> Vec<PlayedReport> {
@@ -421,14 +516,12 @@ impl Lesson {
     /// стоит спросить снова, даже если ученик ничего не нажмёт.
     /// С `last` отвечает всегда.
     pub fn poll(&mut self, last: bool) -> Result<Outcome, Option<Duration>> {
-        let now = Instant::now();
-        if let Some(exercise) = self.exercise.as_mut().filter(|e| !e.reported) {
-            exercise.reported = !exercise.active();
-            return if exercise.reported || last {
-                Ok(exercise.outcome(now))
-            } else {
-                Err(None)
-            };
+        if let Some(outcome) = self.results.pop_front() {
+            return Ok(outcome);
+        }
+        if self.exercise_active() {
+            let exercise = self.exercise_report().filter(|_| last).ok_or(None)?;
+            return Ok(Outcome::ExerciseInProgress { exercise });
         }
         let Some(played) = self.history.back().filter(|_| self.unread > 0) else {
             return if last {
@@ -437,7 +530,7 @@ impl Lesson {
                 Err(None)
             };
         };
-        let left = PAUSE.saturating_sub(now - played.at);
+        let left = PAUSE.saturating_sub(played.at.elapsed());
         if !last && !left.is_zero() {
             return Err(Some(left));
         }
@@ -460,6 +553,12 @@ mod tests {
     use super::*;
 
     fn lesson(steps: &[&[&str]], reveal: Reveal, any_octave: bool) -> Lesson {
+        let mut lesson = Lesson::default();
+        lesson.start(vec![exercise(steps, reveal, any_octave)]);
+        lesson
+    }
+
+    fn exercise(steps: &[&[&str]], reveal: Reveal, any_octave: bool) -> Exercise {
         let steps = steps
             .iter()
             .map(|notes| Step {
@@ -467,19 +566,19 @@ mod tests {
                 hint: Some("подсказка".into()),
             })
             .collect();
+        Exercise::new("т".into(), "и".into(), steps, reveal, any_octave)
+    }
+
+    /// Серия, где задание — одна нота.
+    fn series(notes: &[&str]) -> Lesson {
+        let one = |note: &&str| exercise(&[&[note]], Reveal::OnRequest, false);
         let mut lesson = Lesson::default();
-        lesson.start(Exercise::new(
-            "т".into(),
-            "и".into(),
-            steps,
-            reveal,
-            any_octave,
-        ));
+        lesson.start(notes.iter().map(one).collect());
         lesson
     }
 
     fn revealed(lesson: &Lesson) -> Vec<u8> {
-        let exercise = lesson.exercise.as_ref().unwrap();
+        let exercise = lesson.exercise().unwrap();
         exercise.revealed_notes().map(|n| n.midi).collect()
     }
 
@@ -508,27 +607,29 @@ mod tests {
     #[test]
     fn mistakes_open_hint_then_key() {
         let mut lesson = lesson(&[&["Eb4"], &["F4"]], Reveal::AfterMistakes, false);
-        assert_eq!(lesson.exercise.as_ref().unwrap().hint(), None);
+        assert_eq!(lesson.exercise().unwrap().hint(), None);
         for count in 1..=3 {
             assert!(revealed(&lesson).is_empty());
             lesson.press(64, 80);
-            assert_eq!(lesson.exercise.as_ref().unwrap().mistakes(), count);
-            assert!(lesson.exercise.as_ref().unwrap().hint().is_some());
+            assert_eq!(lesson.exercise().unwrap().mistakes(), count);
+            assert!(lesson.exercise().unwrap().hint().is_some());
         }
         assert_eq!(revealed(&lesson), [63]);
         lesson.press(63, 80);
         assert!(revealed(&lesson).is_empty());
-        let report = lesson.stop().unwrap();
+        let Some(Outcome::ExerciseInProgress { exercise: report }) = lesson.stop().pop() else {
+            panic!()
+        };
         assert_eq!(report.mistakes[0].expected, ["Eb4"]);
         assert_eq!(report.mistakes[0].played, "E4");
-        assert!(lesson.exercise.is_none());
+        assert!(lesson.exercise().is_none());
     }
 
     #[test]
     fn green_stays_and_red_lasts_until_next_correct() {
         let mut lesson = lesson(&[&["C4"], &["Eb4"], &["G4"]], Reveal::OnRequest, false);
         let lit = |lesson: &Lesson| {
-            let exercise = lesson.exercise.as_ref().unwrap();
+            let exercise = lesson.exercise().unwrap();
             [exercise.green(), exercise.red()].map(|notes| ids(notes).join(" "))
         };
         lesson.press(60, 80);
@@ -554,7 +655,7 @@ mod tests {
     fn cancelled_exercise_is_reported_once() {
         let mut lesson = lesson(&[&["C4"], &["D4"]], Reveal::Always, false);
         lesson.press(60, 80);
-        assert!(lesson.ended().is_none());
+        assert!(lesson.results.is_empty());
         lesson.cancel();
         assert!(lesson.shown().is_none() && !lesson.exercise_active());
         let Ok(Outcome::ExerciseCancelled { exercise }) = lesson.poll(false) else {
@@ -562,6 +663,69 @@ mod tests {
         };
         assert_eq!((exercise.finished, exercise.steps_done), (false, 1));
         assert!(matches!(lesson.poll(true), Ok(Outcome::Silence)));
+    }
+
+    #[test]
+    fn series_waits_for_button_and_keeps_results() {
+        let mut lesson = series(&["C4", "D4", "E4"]);
+        assert!(!lesson.has_previous() && lesson.previous().is_none());
+        assert!(lesson.press(60, 80).is_some());
+        // Итог остаётся на экране, пока ученик не нажмёт кнопку.
+        assert_eq!(lesson.position(), Some((1, 3)));
+        assert!(lesson.shown().is_some() && lesson.can_cancel());
+        // Ноты между заданиями не становятся ответом на следующее.
+        lesson.press(62, 80);
+        assert!(lesson.next().is_none());
+        assert_eq!((lesson.position(), lesson.feedback), (Some((2, 3)), None));
+        assert!(lesson.shown().is_some_and(|e| e.green().is_empty()));
+        lesson.press(62, 80);
+        lesson.next();
+        lesson.press(64, 80);
+        assert!(!lesson.has_next() && !lesson.can_cancel());
+        assert!(lesson.next().is_none());
+        assert_eq!(lesson.position(), Some((3, 3)));
+        // ИИ всё это время не спрашивал, но не потерял ни одного итога.
+        for number in 1..=3 {
+            let Ok(Outcome::ExerciseFinished { exercise }) = lesson.poll(false) else {
+                panic!()
+            };
+            assert_eq!((exercise.number, exercise.total), (number, 3));
+        }
+        assert!(matches!(lesson.poll(true), Ok(Outcome::Silence)));
+    }
+
+    #[test]
+    fn returning_starts_new_attempt() {
+        let mut lesson = series(&["C4", "D4"]);
+        // Пролистывание попыткой не считается и ИИ не беспокоит.
+        assert!(lesson.next().is_none() && lesson.previous().is_none());
+        lesson.press(61, 80);
+        lesson.toggle_trying();
+        let Some(Outcome::ExerciseSkipped { exercise }) = lesson.next() else {
+            panic!()
+        };
+        assert_eq!((exercise.attempt, exercise.mistakes.len()), (1, 1));
+        lesson.previous();
+        assert!(lesson.checking());
+        let Some(Outcome::ExerciseFinished { exercise }) = lesson.press(60, 80) else {
+            panic!()
+        };
+        assert_eq!((exercise.attempt, exercise.mistakes.len()), (2, 0));
+        assert_eq!(lesson.stop().len(), 2);
+        assert!(lesson.position().is_none());
+    }
+
+    #[test]
+    fn cancel_ends_whole_series() {
+        let mut lesson = series(&["C4", "D4"]);
+        lesson.press(60, 80);
+        assert!(matches!(
+            lesson.cancel(),
+            Some(Outcome::ExerciseCancelled { .. })
+        ));
+        assert!(lesson.position().is_none() && lesson.shown().is_none());
+        assert!(!lesson.has_next() && lesson.next().is_none());
+        assert!(lesson.cancel().is_none());
     }
 
     #[test]
@@ -574,7 +738,7 @@ mod tests {
         for midi in [62, 65, 60] {
             lesson.press(midi, 80);
         }
-        let exercise = lesson.exercise.as_ref().unwrap();
+        let exercise = lesson.exercise().unwrap();
         assert_eq!((exercise.current, exercise.mistakes()), (1, 1));
         assert_eq!([exercise.green().len(), exercise.red().len()], [1, 1]);
         assert_eq!(lesson.recent(10).len(), 2);

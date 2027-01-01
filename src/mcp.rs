@@ -44,6 +44,7 @@ const DEFAULT_WAIT: u64 = 60;
 const MAX_WAIT: u64 = 300;
 const MAX_DEMO: Duration = Duration::from_secs(60);
 const MAX_STEPS: usize = 100;
+const MAX_EXERCISES: usize = 50;
 const MAX_CHORD: usize = 10;
 const CHANNEL: &str = "claude/channel";
 const CHANNEL_METHOD: &str = "notifications/claude/channel";
@@ -56,10 +57,10 @@ const INSTRUCTIONS: &str = "\
 Если all_keys_labeled = true, перед проверкой знаний попроси выключить подписи в настройках.
 2. list_lessons — готовые сценарии; если есть подходящий, прочитай его read_lesson и веди урок по нему.
 3. Объясни тему коротко и простыми словами, покажи клавиши (highlight_keys) или сыграй пример (play).
-4. Дай задание (start_exercise) и сразу вызови wait_for_player. На exercise_in_progress вызови снова, но после двух-трёх раз без продвижения предложи помощь. При paused = true ученик пробует клавиши сам: не торопи.
-5. Разбери mistakes: что сыграно вместо чего и почему. Похвали за верное, повтори трудное, затем усложняй.
+4. Дай серию заданий от простого к сложному (start_exercises) и сразу вызови wait_for_player: он отвечает после каждого. Листает задания сам ученик кнопками. На exercise_in_progress вызови снова, но после двух-трёх раз без продвижения предложи помощь. При paused = true ученик тренируется: не торопи.
+5. Коротко разбери mistakes: что сыграно вместо чего и почему. Пока number < total, жди следующий итог. После серии повтори трудное, затем усложняй.
 
-Режимы. Задание: верные клавиши горят зелёным до конца, ошибочные красным до следующей верной; ученик может его отменить, тогда спроси, что изменить. \
+Режимы. Задание: верные клавиши горят зелёным до конца, ошибочные красным до следующей верной; ученик может отменить серию, тогда спроси, что изменить. \
 Произвольный: ученик играет что хочет. Если включены каналы, нажатия приходят сами: <channel source=\"piano\" event=\"key\" note=\"C4\">, \
 конец задания — event=\"exercise\". На нажатия отвечай одной короткой фразой, пачку разбирай целиком, инструменты без нужды не вызывай.
 
@@ -74,7 +75,7 @@ pub type Jobs = mpsc::UnboundedReceiver<Job>;
 pub enum Event {
     /// Нажатие в произвольном режиме.
     Key { note: Note, velocity: u8 },
-    /// Задание выполнено или отменено.
+    /// Задание выполнено, брошено или отменено.
     Exercise(Outcome),
 }
 
@@ -291,6 +292,13 @@ struct ExerciseParams {
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+struct SeriesParams {
+    /// Задания по порядку, от 1 до 50.
+    exercises: Vec<ExerciseParams>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct WaitParams {
     /// Сколько секунд ждать самое большее: 1–300, по умолчанию 60.
     timeout_seconds: Option<u64>,
@@ -356,25 +364,24 @@ impl Server {
     }
 
     #[tool(
-        description = "Дать задание: сыграть ноты и аккорды по порядку. Заменяет прошлое задание, убирает прежние текст и подсветку. Программа сама проверяет нажатия и показывает ученику верно или нет. После этого вызови wait_for_player."
+        description = "Дать серию заданий, можно из одного. В каждом нужно сыграть ноты и аккорды по порядку. Заменяет прошлую серию. Программа сама проверяет нажатия и показывает ученику, верно или нет, номер задания и кнопки «Предыдущее задание» и «Следующее задание»: переходит он сам, возврат начинает задание заново. При переходе твои текст и подсветка убираются, поэтому всё нужное пиши в instruction. После этого вызови wait_for_player."
     )]
-    async fn start_exercise(&self, Parameters(params): Parameters<ExerciseParams>) -> ToolResult {
-        let exercise = parse_exercise(params)?;
-        self.run(move |piano, cx| piano.start_exercise(exercise, cx))
+    async fn start_exercises(&self, Parameters(params): Parameters<SeriesParams>) -> ToolResult {
+        let series = parse_series(params)?;
+        self.run(move |piano, cx| piano.start_exercises(series, cx))
             .await?;
-        Ok("Задание на экране. Вызови wait_for_player, чтобы узнать результат.".into())
-    }
-
-    #[tool(description = "Снять текущее задание. Возвращает, что ученик успел сделать.")]
-    async fn stop_exercise(&self) -> ToolResult {
-        match self.run(|piano, cx| piano.stop_exercise(cx)).await? {
-            Some(report) => json(&report),
-            None => Ok("Задания не было".into()),
-        }
+        Ok("Первое задание на экране. Вызови wait_for_player, чтобы узнать результат.".into())
     }
 
     #[tool(
-        description = "Ждать ученика. Если есть задание — до его конца: вернёт exercise_finished с ошибками по шагам, exercise_cancelled, если ученик его отменил, или exercise_in_progress, если время вышло. Без задания — слушать произвольную игру: вернёт played с нотами после паузы в игре или silence. Так проверяй ответы, у которых много верных вариантов."
+        description = "Снять всю серию заданий. Возвращает итоги, которых ты ещё не получил, и незаконченное задание."
+    )]
+    async fn stop_exercises(&self) -> ToolResult {
+        json(&self.run(|piano, cx| piano.stop_exercises(cx)).await?)
+    }
+
+    #[tool(
+        description = "Ждать ученика. В серии заданий отвечает после каждого: exercise_finished с ошибками по шагам, exercise_skipped, если ученик начал и ушёл к другому заданию, exercise_cancelled, если отменил всю серию, или exercise_in_progress, если время вышло. number и total — номер задания и сколько их, attempt — попытка. Накопившиеся итоги отдаёт по одному, по порядку. Если задания нет или оно уже сыграно — слушает произвольную игру: вернёт played с нотами после паузы в игре или silence (в том числе когда ученик ещё не перешёл к следующему заданию). Так проверяй ответы, у которых много верных вариантов."
     )]
     async fn wait_for_player(
         &self,
@@ -570,6 +577,20 @@ fn parse_demo(params: PlayParams) -> Result<Demo, String> {
     Ok(demo)
 }
 
+fn parse_series(params: SeriesParams) -> Result<Vec<Exercise>, String> {
+    if params.exercises.is_empty() || params.exercises.len() > MAX_EXERCISES {
+        return Err(format!(
+            "в серии должно быть от 1 до {MAX_EXERCISES} заданий"
+        ));
+    }
+    let exercises = params.exercises.into_iter().enumerate();
+    exercises
+        .map(|(index, exercise)| {
+            parse_exercise(exercise).map_err(|e| format!("задание {}: {e}", index + 1))
+        })
+        .collect()
+}
+
 fn parse_exercise(params: ExerciseParams) -> Result<Exercise, String> {
     if params.steps.is_empty() || params.steps.len() > MAX_STEPS {
         return Err(format!("в задании должно быть от 1 до {MAX_STEPS} шагов"));
@@ -632,6 +653,21 @@ mod tests {
             let error = exercise(steps(bad)).err().unwrap();
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn bad_exercise_in_series_is_named() {
+        let series = |notes: &[&str]| {
+            let one = |note| serde_json::json!({"title": "", "instruction": "", "steps": [{"notes": [note]}]});
+            let exercises: Vec<_> = notes.iter().map(one).collect();
+            parse_series(
+                serde_json::from_value(serde_json::json!({"exercises": exercises})).unwrap(),
+            )
+        };
+        assert_eq!(series(&["C4", "D4"]).ok().unwrap().len(), 2);
+        assert!(series(&[]).is_err());
+        let error = series(&["C4", "C7"]).err().unwrap();
+        assert!(error.starts_with("задание 2: шаг 1: "), "{error}");
     }
 
     #[test]

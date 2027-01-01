@@ -222,13 +222,13 @@ impl Piano {
         cx.notify();
     }
 
-    fn start_exercise(&mut self, exercise: Exercise, cx: &mut Context<Self>) {
+    fn start_exercises(&mut self, series: Vec<Exercise>, cx: &mut Context<Self>) {
         self.board = Board::default();
-        self.lesson.start(exercise);
+        self.lesson.start(series);
         cx.notify();
     }
 
-    fn stop_exercise(&mut self, cx: &mut Context<Self>) -> Option<ExerciseReport> {
+    fn stop_exercises(&mut self, cx: &mut Context<Self>) -> Vec<Outcome> {
         cx.notify();
         self.lesson.stop()
     }
@@ -312,8 +312,29 @@ impl Piano {
     }
 
     fn cancel_exercise(&mut self, cx: &mut Context<Self>) {
-        self.lesson.cancel();
-        if let Some(outcome) = self.lesson.ended() {
+        let outcome = self.lesson.cancel();
+        self.exercise_left(outcome, cx);
+    }
+
+    fn next_exercise(&mut self, cx: &mut Context<Self>) {
+        if self.lesson.has_next() {
+            // Текст и подсветка ИИ относились к прошлому заданию.
+            self.board = Board::default();
+            let outcome = self.lesson.next();
+            self.exercise_left(outcome, cx);
+        }
+    }
+
+    fn previous_exercise(&mut self, cx: &mut Context<Self>) {
+        if self.lesson.has_previous() {
+            self.board = Board::default();
+            let outcome = self.lesson.previous();
+            self.exercise_left(outcome, cx);
+        }
+    }
+
+    fn exercise_left(&mut self, outcome: Option<Outcome>, cx: &mut Context<Self>) {
+        if let Some(outcome) = outcome {
             self.tell_ai(Event::Exercise(outcome));
         }
         self.waiting.wake();
@@ -485,7 +506,7 @@ impl Piano {
             engine.note_on(note, velocity);
         }
         let (trying, checking) = (self.lesson.trying(), self.lesson.checking());
-        self.lesson.press(note, velocity);
+        let outcome = self.lesson.press(note, velocity);
         // В задании нота называется так, как в нём написана.
         let spelled = self.lesson.feedback.filter(|_| checking);
         let spelled = spelled.map(|feedback| feedback.note());
@@ -499,7 +520,7 @@ impl Piano {
                 let note = Note::from_midi(note);
                 self.tell_ai(Event::Key { note, velocity });
             }
-        } else if let Some(outcome) = self.lesson.ended() {
+        } else if let Some(outcome) = outcome {
             self.tell_ai(Event::Exercise(outcome));
         }
         self.waiting.wake();
@@ -691,12 +712,19 @@ impl Piano {
 
     fn render_lesson(&self, cx: &mut Context<Self>) -> Div {
         let exercise = self.lesson.shown();
-        let title = match exercise {
-            Some(exercise) => {
+        let position = self.lesson.position();
+        let position = position.map(|(number, total)| format!("Задание {number} из {total}"));
+        let title = match (exercise, position) {
+            (Some(exercise), Some(position)) => {
                 let (done, total) = exercise.progress();
-                format!("Задание: {}  ·  {done} из {total}", exercise.title)
+                format!(
+                    "{position}: {}  ·  сыграно {done} из {total}",
+                    exercise.title
+                )
             }
-            None => {
+            // Серия ещё открыта, но ученик играет своё.
+            (None, Some(position)) => format!("Произвольный режим  ·  {position} выполнено"),
+            (_, None) => {
                 let link = if self.ai_connected {
                     "ИИ подключён"
                 } else {
@@ -718,7 +746,7 @@ impl Piano {
             }
         });
         let feedback = if self.lesson.trying() {
-            let text = "Пробуйте: нажатия не проверяются и не отправляются ИИ";
+            let text = "Тренировка: нажатия не проверяются и не отправляются ИИ";
             Some((text.to_owned(), MUTED))
         } else {
             feedback
@@ -751,13 +779,21 @@ impl Piano {
 
     fn render_lesson_buttons(&self, cx: &mut Context<Self>) -> Div {
         let trying = self.lesson.trying();
-        div()
-            .flex()
-            .flex_wrap()
-            .justify_end()
-            .gap_3()
-            // В узком окне кнопки переносятся, а не вытесняют текст.
-            .max_w(relative(0.6))
+        let row = || div().flex().flex_wrap().justify_end().gap_3();
+        // Отдельный ряд: кнопки перехода не сдвигаются, когда меняются остальные.
+        let navigation = self.lesson.position().map(|_| {
+            let (previous, next) = (self.lesson.has_previous(), self.lesson.has_next());
+            row()
+                .child(
+                    button("previous", "Предыдущее задание", false, previous)
+                        .on_click(cx.listener(|this, _, _, cx| this.previous_exercise(cx))),
+                )
+                .child(
+                    button("next", "Следующее задание", false, next)
+                        .on_click(cx.listener(|this, _, _, cx| this.next_exercise(cx))),
+                )
+        });
+        let actions = row()
             .child(
                 button("repeat", "Повторить пример", false, self.demo.is_some())
                     .on_click(cx.listener(|this, _, _, cx| this.repeat_demo(cx))),
@@ -766,7 +802,7 @@ impl Piano {
                 let label = if trying {
                     "Продолжить"
                 } else {
-                    "Попробовать"
+                    "Тренировка"
                 };
                 buttons
                     .child(
@@ -779,11 +815,26 @@ impl Piano {
                                 .on_click(cx.listener(|this, _, _, cx| this.request_hint(cx))),
                         )
                     })
-                    .child(
-                        button("cancel", "Отменить задание", true, true)
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_exercise(cx))),
-                    )
             })
+            .when(self.lesson.can_cancel(), |buttons| {
+                let label = match self.lesson.position() {
+                    Some((_, total)) if total > 1 => "Отменить все задания",
+                    _ => "Отменить задание",
+                };
+                buttons.child(
+                    button("cancel", label, true, true)
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_exercise(cx))),
+                )
+            });
+        div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_3()
+            // В узком окне кнопки переносятся, а не вытесняют текст.
+            .max_w(relative(0.6))
+            .children(navigation)
+            .child(actions)
     }
 
     /// Цвет подсветки и подпись клавиши. Чем важнее, тем раньше проверяется.
