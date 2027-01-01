@@ -19,10 +19,10 @@ use std::{
 };
 
 use gpui::{
-    Anchor, Anchored, Animation, AnimationExt, App, Bounds, Context, Div, Entity, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Stateful, Task,
-    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, anchored, canvas, div,
-    point, prelude::*, px, relative, rgb, size,
+    Anchor, Anchored, Animation, AnimationExt, AnyView, App, Bounds, Context, Div, Entity,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
+    Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, anchored,
+    canvas, div, point, prelude::*, px, relative, rgb, size,
 };
 use gpui_platform::application;
 use rustysynth::SoundFont;
@@ -653,6 +653,7 @@ impl Piano {
             )
             .child(
                 button("pedal", "Педаль", self.pedal, true)
+                    .tooltip(tooltip("Звук тянется после отпускания клавиши"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_pedal(cx))),
             )
             .child({
@@ -795,6 +796,7 @@ impl Piano {
                 )
                 .child(
                     button("again", "Повторить", false, self.lesson.can_repeat())
+                        .tooltip(tooltip("Начать это задание заново"))
                         .on_click(cx.listener(|this, _, _, cx| this.repeat_exercise(cx))),
                 )
                 .child(
@@ -805,22 +807,25 @@ impl Piano {
         let actions = row()
             .child(
                 button("repeat", "Повторить пример", false, self.demo.is_some())
+                    .tooltip(tooltip("Ещё раз сыграть мелодию от ИИ"))
                     .on_click(cx.listener(|this, _, _, cx| this.repeat_demo(cx))),
             )
             .when(self.lesson.exercise_active(), |buttons| {
-                let label = if trying {
-                    "Продолжить"
+                let (label, about) = if trying {
+                    ("Продолжить", "Вернуться к заданию с того же места")
                 } else {
-                    "Тренировка"
+                    ("Тренировка", "Нажатия не проверяются и не отправляются ИИ")
                 };
                 buttons
                     .child(
                         button("try", label, false, true)
+                            .tooltip(tooltip(about))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_trying(cx))),
                     )
                     .when(!trying, |buttons| {
                         buttons.child(
                             button("hint", "Подсказка", false, true)
+                                .tooltip(tooltip("Обвести следующую клавишу"))
                                 .on_click(cx.listener(|this, _, _, cx| this.request_hint(cx))),
                         )
                     })
@@ -961,6 +966,26 @@ fn button(
             }
         })
         .child(label.into())
+}
+
+/// Всплывающая подсказка к кнопке.
+struct Tooltip(&'static str);
+
+impl Render for Tooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0xcdd6f4))
+            .text_color(rgb(0x11111b))
+            .text_sm()
+            .child(self.0)
+    }
+}
+
+fn tooltip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |_, cx| cx.new(|_| Tooltip(text)).into()
 }
 
 fn music_dir() -> PathBuf {
