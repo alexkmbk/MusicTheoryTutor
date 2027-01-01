@@ -301,7 +301,7 @@ pub enum Outcome {
     ExerciseFinished {
         exercise: ExerciseReport,
     },
-    /// Ученик начал задание и ушёл к другому, не закончив.
+    /// Ученик начал задание, но ушёл к другому или начал заново, не закончив.
     ExerciseSkipped {
         exercise: ExerciseReport,
     },
@@ -396,6 +396,16 @@ impl Lesson {
     /// «Предыдущее задание».
     pub fn previous(&mut self) -> Option<Outcome> {
         self.has_previous().then(|| self.open(self.index - 1))?
+    }
+
+    /// Есть что начинать заново.
+    pub fn can_repeat(&self) -> bool {
+        self.position().is_some() && self.exercise().is_some_and(Exercise::touched)
+    }
+
+    /// «Повторить»: текущее задание с начала.
+    pub fn repeat(&mut self) -> Option<Outcome> {
+        self.can_repeat().then(|| self.open(self.index))?
     }
 
     fn open(&mut self, index: usize) -> Option<Outcome> {
@@ -713,6 +723,27 @@ mod tests {
         assert_eq!((exercise.attempt, exercise.mistakes.len()), (2, 0));
         assert_eq!(lesson.stop().len(), 2);
         assert!(lesson.position().is_none());
+    }
+
+    #[test]
+    fn repeat_restarts_current_exercise() {
+        let mut lesson = series(&["C4", "D4"]);
+        assert!(!lesson.can_repeat() && lesson.repeat().is_none());
+        lesson.press(61, 80);
+        let Some(Outcome::ExerciseSkipped { exercise }) = lesson.repeat() else {
+            panic!()
+        };
+        assert_eq!((exercise.attempt, exercise.mistakes.len()), (1, 1));
+        assert!(lesson.shown().is_some_and(|e| e.red().is_empty()));
+        // Законченное тоже можно повторить, даже если уже сыграно своё.
+        lesson.press(60, 80);
+        lesson.press(72, 80);
+        assert!(lesson.shown().is_none() && lesson.repeat().is_none());
+        assert!(lesson.checking() && lesson.shown().is_some());
+        assert_eq!(lesson.position(), Some((1, 2)));
+        assert_eq!(lesson.exercise_report().unwrap().attempt, 3);
+        lesson.cancel();
+        assert!(!lesson.can_repeat());
     }
 
     #[test]

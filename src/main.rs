@@ -333,6 +333,11 @@ impl Piano {
         }
     }
 
+    fn repeat_exercise(&mut self, cx: &mut Context<Self>) {
+        let outcome = self.lesson.repeat();
+        self.exercise_left(outcome, cx);
+    }
+
     fn exercise_left(&mut self, outcome: Option<Outcome>, cx: &mut Context<Self>) {
         if let Some(outcome) = outcome {
             self.tell_ai(Event::Exercise(outcome));
@@ -787,6 +792,10 @@ impl Piano {
                 .child(
                     button("previous", "Предыдущее задание", false, previous)
                         .on_click(cx.listener(|this, _, _, cx| this.previous_exercise(cx))),
+                )
+                .child(
+                    button("again", "Повторить", false, self.lesson.can_repeat())
+                        .on_click(cx.listener(|this, _, _, cx| this.repeat_exercise(cx))),
                 )
                 .child(
                     button("next", "Следующее задание", false, next)
